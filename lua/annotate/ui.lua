@@ -33,6 +33,9 @@ function M.input(cfg)
   vim.wo[w].wrap = true
 
   local function close()
+    -- 退出插入模式再关窗：输入浮窗关闭后若残留 insert，光标会落回代码缓冲区
+    -- 继续处于编辑态，误触即改动代码。插入态只应存在于输入浮窗内。
+    pcall(vim.cmd, "stopinsert")
     if vim.api.nvim_win_is_valid(w) then
       vim.api.nvim_win_close(w, true)
     end

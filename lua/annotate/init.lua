@@ -17,11 +17,14 @@ local M = {}
 ---@field model? string        传给 pi 的 --model，默认用 pi 全局默认模型
 ---@field keymaps? boolean     默认 true，注册 <localleader>z 家族
 ---@field wrap_width_max? number  virt_lines 换行最大宽度，默认 88
+---@field tools? string|false  传给 pi 的 --tools 只读工具白名单；nil=默认只读集，
+---                            false=完全禁用工具（--no-tools）
 local opts = {
   data_dir = ".annotate",
   model = nil,
   keymaps = true,
   wrap_width_max = 88,
+  tools = nil,
 }
 
 -- ── 范围与定位 ────────────────────────────────────────────────────
@@ -151,6 +154,106 @@ function M.peek()
     return
   end
   ui.peek(en)
+end
+
+-- ── 复制（,zy / :AnnotateCopy）: 注释内容无法 yank（是 virtual text），
+--    这里把全部问答轮次拼成纯文本放进系统剪贴板 ────────────────────
+
+---当前注释的可复制纯文本（位置头 + 每轮 问/答）
+local function entry_text(en)
+  local start = M.entry_start(en)
+  local out = {
+    ("%s:%d-%d"):format(en.path, start + 1, store.entry_end(en, start) + 1),
+  }
+  for i, r in ipairs(en.rounds or {}) do
+    out[#out + 1] = ""
+    out[#out + 1] = ("轮次 %d"):format(i)
+    out[#out + 1] = "问: " .. (r.q or "")
+    local a = r.a
+    if a == nil then
+      a = r.err and ("⚠ " .. r.err) or "⏳ 思考中…"
+    end
+    out[#out + 1] = "答: " .. a
+  end
+  return table.concat(out, "\n")
+end
+
+---当前光标注释的可读文本（全部轮次）；无注释返回 nil。
+---供复制 / 打开 pi 聊天预填输入框等外部集成使用。
+function M.text()
+  local en = M.at_cursor()
+  if not en then
+    return nil
+  end
+  return entry_text(en)
+end
+
+function M.copy()
+  local text = M.text()
+  if not text then
+    vim.notify("annotate: 此行没有注释", vim.log.levels.WARN)
+    return
+  end
+  local en = M.at_cursor()
+  local has_clip = vim.fn.has("clipboard") == 1
+  if has_clip then
+    pcall(vim.fn.setreg, "+", text, "v")
+  end
+  pcall(vim.fn.setreg, '"', text, "v")
+  local n = #(en.rounds or {})
+  vim.notify(
+    has_clip and ("annotate: 已复制 %d 轮问答到系统剪贴板"):format(n)
+      or ("annotate: 已复制 %d 轮问答到寄存器 \"（无系统剪贴板）"):format(n),
+    vim.log.levels.INFO)
+end
+
+-- ── 打开 DeepSeek（,qw）: 复制段落代码+全部问答到系统剪贴板，并打开网页 ──
+
+---把当前注释所在段落的代码 + 问答复制到系统剪贴板，并打开 chat.deepseek.com，
+---方便直接粘贴追问（DeepSeek 网页不读剪贴板，需手动 Cmd+V）。
+function M.deepseek()
+  local en = M.at_cursor()
+  if not en then
+    vim.notify("annotate: 此行没有注释", vim.log.levels.WARN)
+    return
+  end
+  local start = M.entry_start(en)
+  local e = store.entry_end(en, start)
+  local parts = { "请根据下面的代码和已有的问答继续解答。", "" }
+  if en.buf and vim.api.nvim_buf_is_valid(en.buf) then
+    local code = vim.api.nvim_buf_get_lines(en.buf, start, e + 1, false)
+    parts[#parts + 1] = ("文件: %s:%d-%d"):format(en.path, start + 1, e + 1)
+    parts[#parts + 1] = "```"
+    for _, l in ipairs(code) do
+      parts[#parts + 1] = l
+    end
+    parts[#parts + 1] = "```"
+    parts[#parts + 1] = ""
+  end
+  parts[#parts + 1] = entry_text(en)
+  local text = table.concat(parts, "\n")
+
+  local has_clip = vim.fn.has("clipboard") == 1
+  if has_clip then
+    pcall(vim.fn.setreg, "+", text, "v")
+  end
+  pcall(vim.fn.setreg, '"', text, "v")
+
+  local url = "https://chat.deepseek.com"
+  local opened = false
+  if vim.ui and vim.ui.open then
+    local ok, obj = pcall(vim.ui.open, url)
+    opened = ok and obj ~= nil
+  end
+  if not opened then
+    local cmd = vim.fn.has("mac") == 1 and { "open", url } or { "xdg-open", url }
+    pcall(vim.fn.jobstart, cmd)
+  end
+
+  vim.notify(
+    has_clip and "annotate: 已复制代码+问答，已打开 DeepSeek，粘贴（Cmd+V）即可"
+      or "annotate: 已复制到寄存器 \"（无系统剪贴板），已打开 DeepSeek",
+    vim.log.levels.INFO)
 end
 
 -- ── trace 模式（,zd）: 函数内关键行 mock 数据注释 ────────────────
@@ -413,6 +516,7 @@ local function default_keymaps()
     M.ask(nil)
   end, "annotate: AI 提问/追问", { "n", "v" })
   map("<localleader>zp", M.peek, "annotate: 查看问答")
+  map("<localleader>zy", M.copy, "annotate: 复制问答内容到剪贴板")
   map("<localleader>zx", M.delete, "annotate: 删除注释")
   map("<localleader>zr", function()
     M.reanchor(nil)
@@ -445,6 +549,7 @@ local function command_specs()
       M.ask(info.args ~= "" and info.args or nil, range)
     end, { range = true, nargs = "?", desc = "annotate: 提问/追问（AI 回答成注释）" } },
     { "AnnotatePeek", M.peek, { desc = "annotate: 查看全部问答轮次" } },
+    { "AnnotateCopy", M.copy, { desc = "annotate: 复制当前注释问答到剪贴板" } },
     { "AnnotateDelete", M.delete, { desc = "annotate: 删除本行注释" } },
     { "AnnotateReanchor", function(info)
       local range = (info.range == 2 or (info.line1 ~= info.line2)) and { info.line1 - 1, info.line2 - 1 } or nil

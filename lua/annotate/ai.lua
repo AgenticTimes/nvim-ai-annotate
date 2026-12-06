@@ -7,8 +7,25 @@ local store = require("annotate.store")
 
 local M = {}
 
-local opts = { model = nil }
+local opts = { model = nil, tools = nil }
 local jobs = {} ---@type table<string, any> entry.id → system handle
+
+-- 只读工具白名单：基础读文件 + （有索引时）codegraph 定位。
+-- 绝不含 edit/write/bash —— annotate 只读代码、不改代码。
+local BASE_READ_TOOLS = { "read", "grep", "find", "glob", "ls" }
+local CODEGRAPH_TOOLS = {
+  "codegraph_status", "codegraph_search", "codegraph_explore", "codegraph_node",
+  "codegraph_callers", "codegraph_callees", "codegraph_impact", "codegraph_files",
+}
+
+--- 当前 cwd（向上）是否有 codegraph 索引。没有就不下发 codegraph_* 工具，
+--- 免得模型对着不存在的索引反复失败、空转拖慢。
+local function codegraph_available()
+  local ok, found = pcall(vim.fs.find, ".codegraph", {
+    upward = true, path = vim.fn.getcwd(), type = "directory",
+  })
+  return ok and found and found[1] ~= nil
+end
 
 function M.setup(user_opts)
   opts = vim.tbl_extend("force", opts, user_opts or {})
@@ -44,7 +61,7 @@ local function build_prompt(en, round)
     end
   end
   local parts = {
-    "请阅读以下代码并回答问题。你没有任何可用工具，不要尝试调用任何工具、不要输出工具调用格式的文本；直接给出最终答案。回答将被当作代码内联注释展示：用中文、精炼、直接给结论，不要客套。多行答案可以，但每行独立完整。",
+    "请阅读以下代码并回答问题。你只有只读工具（codegraph_* 用于定位代码在项目中的位置/调用关系，read/grep/find/glob/ls 用于读取代码），可按需读代码理解上下文；禁止编辑或修改任何文件。用中文、精炼、直接给结论，不要客套。回答将被当作代码内联注释展示：多行答案可以，但每行独立完整；不要输出工具调用格式的文本。",
     "",
     "文件: " .. en.path .. ":" .. (live_row + 1) .. "-" .. (store.entry_end(en, live_row) + 1),
   }
@@ -121,14 +138,21 @@ local function default_backend(prompt, cfg)
         if msg.model then
           model = msg.model
         end
-        for _, c in ipairs(msg.content or {}) do
-          if c.type == "text" and c.text and c.text:match("%S") then
-            final_text = c.text
+        -- content 可能是 table（assistant/user 多段）也可能是 string（tool 结果），
+        -- 只解析 table；string 跳过，避免 ipairs 报错。
+        local content = msg.content
+        if type(content) == "table" then
+          for _, c in ipairs(content) do
+            if type(c) == "table" and c.type == "text" and c.text and c.text:match("%S") then
+              final_text = c.text
+            end
           end
         end
       end
     elseif t == "agent_end" then
-      finish(nil, table.concat(acc))
+      -- 启用工具后一次回答可能有多轮（先调用工具再答复）：优先用最后一条
+      -- assistant 消息的完整文本（final_text），避免把调用工具前的旁白也带进来。
+      finish(nil, final_text or table.concat(acc))
     elseif t == "error" then
       finish(tostring(ev.message or ev.error or "pi rpc 错误"), nil)
     end
@@ -154,7 +178,21 @@ local function default_backend(prompt, cfg)
   end
 
   local stderr_tail = ""
-  local cmd = { "pi", "--mode", "rpc", "--no-session", "--no-tools" }
+  local cmd = { "pi", "--mode", "rpc", "--no-session" }
+  if arg.no_tools or opts.tools == false then
+    cmd[#cmd + 1] = "--no-tools"
+  else
+    local tools = opts.tools
+    if type(tools) ~= "string" then
+      local list = vim.deepcopy(BASE_READ_TOOLS)
+      if codegraph_available() then
+        vim.list_extend(list, CODEGRAPH_TOOLS)
+      end
+      tools = table.concat(list, ",")
+    end
+    cmd[#cmd + 1] = "--tools"
+    cmd[#cmd + 1] = tools
+  end
   if opts.model then
     cmd[#cmd + 1] = "--model"
     cmd[#cmd + 1] = opts.model
@@ -285,11 +323,17 @@ local function parse_trace_items(answer)
   local text = answer
   -- 剥掉 markdown 围栏
   text = text:gsub("```[%w%-]*%s*", ""):gsub("```", "")
-  local i, j = text:find("[", 1, true), text:find("]", 1, true)
-  if not i or not j or j <= i then
-    return nil, "AI 返回中未找到 JSON 数组"
+  -- 先整体尝试；再退回 [..] 片段（取第一个 [ 到最后一个 ]，避免 text 里
+  -- 出现 "a[0]" 这类内层 ] 把 JSON 提前截断导致解析失败）
+  local ok, decoded = pcall(vim.json.decode, text)
+  if not (ok and type(decoded) == "table") then
+    local i = text:find("[", 1, true)
+    local j = text:match(".*()%]")
+    if not i or not j or j <= i then
+      return nil, "AI 返回中未找到 JSON 数组"
+    end
+    ok, decoded = pcall(vim.json.decode, text:sub(i, j))
   end
-  local ok, decoded = pcall(vim.json.decode, text:sub(i, j))
   if not ok or type(decoded) ~= "table" then
     return nil, "JSON 解析失败"
   end
@@ -318,7 +362,8 @@ function M.trace(code_lines, ft, cb, first_line)
     numbered[#numbered + 1] = string.format("%3d| %s", first_line + i - 1, l)
   end
   local prompt = table.concat({
-    "你是代码执行模拟器。你没有任何可用工具，不要尝试调用任何工具；直接给出最终答案。",
+    "你是代码执行模拟器。你只有只读工具（codegraph_* 用于定位符号/类型/调用关系，read/grep/find/ls 用于读取相关代码），可按需读取被调用函数、结构体/类型定义来让 mock 数据更准确；禁止编辑或修改任何文件。",
+    "尽量少查：能直接从函数体推断的就不要调用工具；确需读取被调函数/类型时，最多查 2-3 处关键定义，避免拖慢。",
     "",
     "下面是函数代码（带行号，行号是该文件的真实行号，从 1 开始）。请为其中的**关键行**模拟一次执行的 mock 数据：",
     "变量赋值、条件分支、函数调用、循环、return 等处各选一行（总数不超过 12 行），",
@@ -337,6 +382,8 @@ function M.trace(code_lines, ft, cb, first_line)
     "```",
   }, "\n")
   local h = M._backend()(prompt, {
+    -- 与解释模式一致：允许只读工具（settings 里 tools=false 时仍会关掉），
+    -- 让它能读被调函数/类型定义，从而提高逐行 mock 数据的准确性。
     on_done = function(err, answer, model)
       dispatch(function()
         if err then

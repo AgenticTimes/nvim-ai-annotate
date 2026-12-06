@@ -26,13 +26,14 @@ virtual text 注释；注释锚在 extmark 上跟随编辑移动，持久化到�
 | `,zl`    | n       | 本文件注释列表（回车跳转）            |
 | `,zl` → `L`（`,zL`） | n | 项目全部注释列表（跨文件跳转） |
 | `,zp`    | n       | 浮窗查看全部问答轮次                  |
+| `,zy`    | n       | **复制**当前注释的全部问答到系统剪贴板 |
 | `,zx`    | n       | 删除本行注释（本文件有 trace 时删 trace） |
 | `,zr`    | n / v   | 重新锚定（锚行被改动、标记 ⚠ 后用）   |
 | `,zt`    | n       | 展开或折叠本文件所有注释              |
 | `,z]` / `,z[` | n  | 跳到下一个 / 上一个注释               |
 | `,zo` / `,zO` | n  | 切换下一轮 / 上一轮回答               |
 
-对应命令：`:AnnotateAsk`、`:AnnotateTrace`、`:AnnotatePeek`、`:AnnotateDelete`、`:AnnotateReanchor`、
+对应命令：`:AnnotateAsk`、`:AnnotateTrace`、`:AnnotatePeek`、`:AnnotateCopy`、`:AnnotateDelete`、`:AnnotateReanchor`、
 `:AnnotateToggle`、`:AnnotateNext` / `:AnnotatePrev`、`:AnnotateRound`、`:AnnotateRefresh`。
 `:5,12AnnotateAsk 这个函数是干嘛的` 可直接对范围提问。
 
@@ -68,11 +69,16 @@ require("annotate").setup({
   model = nil,        -- 传给 pi 的 --model；nil 用 pi 全局默认
   keymaps = true,
   wrap_width_max = 88,
+  tools = nil,        -- 只读工具白名单；nil=默认只读集，false=--no-tools
 })
 ```
 
-AI 后端走 `pi -p --mode json --no-session --no-tools`（一次性、无工具、
-不落会话），回答完成后落盘。
+AI 后端走 `pi --mode rpc --no-session`（一次性、不落会话）。默认只放行
+**只读**工具：`read/grep/find/glob/ls` + `codegraph_*` —— AI 可按需用
+codegraph 定位代码位置、读取相关代码来理解上下文，但**不含** `edit/write/bash`，
+不会改动任何文件。`trace` 模式（`,zd`）同样默认用这套只读工具，可读取被调
+用函数/类型定义来让逐行 mock 数据更准确（它本来就已拿到光标所在函数的完整代码）。
+回答完成后落盘。`tools` 可覆盖白名单（字符串），设为 `false` 回到完全无工具。
 
 ## 测试
 
