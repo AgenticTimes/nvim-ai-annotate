@@ -7,7 +7,8 @@ local M = {}
 
 local ns_id ---@type integer|nil
 local opts = { wrap_width_max = 88 }
-local collapsed = {} ---@type table<integer, boolean> buf → 折叠态
+-- 每文件展开态(默认折叠: 行尾一行摘要, ,zt 展开)
+local expanded = {} ---@type table<integer, boolean> buf → 展开态
 
 function M.ns()
   if not ns_id then
@@ -37,11 +38,18 @@ function M.setup(user_opts)
   hl(0, "AnnotateSignPending", { link = "DiagnosticWarn" })
   hl(0, "AnnotateTraceMark", { link = "DiagnosticOk" })
   hl(0, "AnnotateTraceText", { link = "Comment" })
+  hl(0, "AnnotateBorder", { link = "NonText" })
 end
 
 function M.toggle(buf)
-  collapsed[buf] = not collapsed[buf]
+  expanded[buf] = not expanded[buf]
 end
+
+---显式设置展开态(测试/跳转预展开用)
+function M.expand(buf, on)
+  expanded[buf] = on and true or nil
+end
+
 
 function M.entry_clear(en)
   if en.mark and en.buf and vim.api.nvim_buf_is_valid(en.buf) then
@@ -142,41 +150,17 @@ function M.entry(en)
   local pending = round and round.a == nil and not round.err
   local failed = en.error or (round and round.err)
 
-  local lines = {} ---@type table<table>
+  local lines = {} ---@type table<table> -- { text, hl } 原始内容(无前缀), 收集后统一画框
   local function add(txt, hl)
     for _, seg in ipairs(wrap(txt, width)) do
-      lines[#lines + 1] = { { "  " .. seg, hl } }
+      lines[#lines + 1] = { seg, hl }
     end
   end
   local function add1(txt, hl)
-    lines[#lines + 1] = { { "  " .. txt, hl } }
+    lines[#lines + 1] = { txt, hl }
   end
 
-  if collapsed[buf] then
-    -- 折叠: 行尾一行摘要
-    local summary
-    if pending and round.stream then
-      summary = round.stream
-    elseif pending then
-      summary = "⏳ 思考中…"
-    elseif failed then
-      summary = "⚠ 调用失败"
-    else
-      summary = (round and round.a or "")
-    end
-    summary = vim.fn.strdisplaywidth(summary) > width and vim.fn.strcharpart(summary, 0, width - 1) .. "…" or summary
-    en.mark = vim.api.nvim_buf_set_extmark(buf, M.ns(), row, 0, {
-      sign_text = stale and "!" or (pending and "◇" or "◆"),
-      sign_hl_group = pending and "AnnotateSignPending" or "AnnotateSign",
-      virt_text_pos = "eol",
-      virt_text = { { "❓ " .. summary, "AnnotateMeta" } },
-      hl_mode = "combine",
-      undo_restore = false,
-    })
-    return
-  end
-
-  add1("❓ " .. (round and round.q or ""), "AnnotateQuestion")
+  -- 回答内容收集(问题收集后画框时进标题, 不走这里)
   if pending and round.stream then
     -- 流式接收中: 渲染已有部分答案
     local sl = vim.split(round.stream, "\n", { plain = true })
@@ -195,24 +179,102 @@ function M.entry(en)
       add(l, "AnnotateAnswer")
     end
   end
-  local meta = {}
+
+  if not expanded[buf] then
+    -- 折叠(默认): 行尾一行摘要
+    local summary
+    local q = (round and round.q or ""):gsub("\n", " ")
+    if pending and round.stream then
+      summary = q .. " ⇒ " .. round.stream
+    elseif pending then
+      summary = q .. " ⏳"
+    elseif failed then
+      summary = q .. " ⚠ 调用失败"
+    else
+      summary = q .. " ⇒ " .. (round and round.a or ""):gsub("\n", " ")
+    end
+    summary = vim.fn.strdisplaywidth(summary) > width and vim.fn.strcharpart(summary, 0, width - 1) .. "…" or summary
+    en.mark = vim.api.nvim_buf_set_extmark(buf, M.ns(), row, 0, {
+      sign_text = stale and "!" or (pending and "◇" or "◆"),
+      sign_hl_group = pending and "AnnotateSignPending" or "AnnotateSign",
+      virt_text_pos = "eol",
+      virt_text = { { "❓ " .. summary, "AnnotateMeta" } },
+      hl_mode = "combine",
+      undo_restore = false,
+    })
+    return
+  end
+
+  -- ── pi.nvim thinking-box 风格虚线框: 顶=问题 底=meta 侧=┊ ──
+  local BORDER = "AnnotateBorder"
+  local function dw(s)
+    return vim.fn.strdisplaywidth(s)
+  end
+  local function pad_to(s, w)
+    local d = dw(s)
+    if d >= w then
+      return s
+    end
+    return s .. string.rep(" ", w - d)
+  end
+  local function cap_to(s, w)
+    -- 按显示宽截断(wrap 产物一般不超, 这是兜底)
+    if dw(s) <= w then
+      return s
+    end
+    local n = vim.fn.strchars(s)
+    local hi = n
+    while hi > 0 and dw(vim.fn.strcharpart(s, 0, hi)) > w do
+      hi = hi - 1
+    end
+    return vim.fn.strcharpart(s, 0, hi)
+  end
+
+  local qsegs = wrap("❓ " .. (round and round.q or ""), width)
+  local title = cap_to(qsegs[1] or "", width - 1)
+  local boxed = {}
+  local k = math.max(1, width - 1 - dw(title))
+  boxed[#boxed + 1] = {
+    { "╭─ ", BORDER }, { title, "AnnotateQuestion" }, { " " .. string.rep("┄", k) .. "╮", BORDER },
+  }
+  -- 问题与答案之间的横向虚线分隔 (┈ 比 ┄ 更轻, 与边框区分)
+  boxed[#boxed + 1] = {
+    { "┊ ", BORDER }, { string.rep("┈", width), BORDER }, { " ┊", BORDER },
+  }
+  for i = 2, #qsegs do
+    lines[#lines + 1] = { qsegs[i], "AnnotateQuestion" }
+  end
+  for _, seg in ipairs(lines) do
+    boxed[#boxed + 1] = {
+      { "┊ ", BORDER }, { pad_to(seg[1], width), seg[2] }, { " ┊", BORDER },
+    }
+  end
+  local footer = {}
   if stale then
-    meta[#meta + 1] = "⚠ 已漂移 · ,zr 重新锚定"
+    footer[#footer + 1] = "⚠ 已漂移 · ,zr 重新锚定"
   end
   if #(en.rounds or {}) > 1 then
-    meta[#meta + 1] = ("×%d/%d · ,zo 切换轮次"):format(en.shown or 1, #en.rounds)
+    footer[#footer + 1] = ("×%d/%d · ,zo 切换轮次"):format(en.shown or 1, #en.rounds)
   end
   if round and round.model then
-    meta[#meta + 1] = round.model
+    footer[#footer + 1] = round.model
   end
-  if #meta > 0 then
-    add1(table.concat(meta, "  "), "AnnotateMeta")
+  local ftxt = cap_to(table.concat(footer, "  "), width - 1)
+  local kf = math.max(1, width - dw(ftxt))
+  if #ftxt > 0 then
+    boxed[#boxed + 1] = {
+      { "╰ ", BORDER }, { ftxt, "AnnotateMeta" }, { " " .. string.rep("┄", kf) .. "╯", BORDER },
+    }
+  else
+    boxed[#boxed + 1] = {
+      { "╰" .. string.rep("┄", width + 2) .. "╯", BORDER },
+    }
   end
 
   en.mark = vim.api.nvim_buf_set_extmark(buf, M.ns(), row, 0, {
     sign_text = stale and "!" or (pending and "◇" or "◆"),
     sign_hl_group = pending and "AnnotateSignPending" or "AnnotateSign",
-    virt_lines = lines,
+    virt_lines = boxed,
     undo_restore = false,
   })
 end

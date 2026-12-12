@@ -37,8 +37,36 @@ h.assert_truthy(asks[1]:find("local function alpha"), "提示词带代码片段"
 
 local mark = vim.api.nvim_buf_get_extmark_by_id(b, render.ns(), en.mark, { details = true })
 h.assert_eq(mark[1], 0, "extmark 在第 1 行")
+-- 默认折叠: 行尾一行摘要, 不展开大框
+h.assert_eq(mark[3].virt_lines, nil, "默认折叠: 无 virt_lines")
+h.assert_truthy(mark[3].virt_text, "默认折叠: 行尾摘要")
+h.assert_truthy(table.concat(vim.tbl_map(function(x) return x[1] end, mark[3].virt_text)):find("这个函数做什么", 1, true), "摘要含问题")
+-- ,zt 展开 → 完整框
+render.toggle(b)
+render.entry(en)
+mark = vim.api.nvim_buf_get_extmark_by_id(b, render.ns(), en.mark, { details = true })
 h.assert_truthy(mark[3].virt_lines, "有 virt_lines")
 h.assert_truthy((mark[3].sign_text or ""):find("◆", 1, true), "完成态 sign")
+
+-- 虚线框美化 (pi.nvim thinking box 风格): 顶 ╭─ 侧 ┊ 底 ╰, 行宽一致
+local vl = mark[3].virt_lines
+local vtext = function(row)
+  return table.concat(vim.tbl_map(function(x) return x[1] end, vl[row]))
+end
+h.assert_truthy(vim.startswith(vtext(1), "╭─"), "框顶 ╭─")
+h.assert_truthy(vim.startswith(vtext(#vl), "╰"), "框底 ╰")
+for i = 2, #vl - 1 do
+  h.assert_truthy(vim.startswith(vtext(i), "┊"), "框侧 ┊ 行" .. i)
+end
+h.assert_truthy(vtext(1):find("这个函数做什么", 1, true), "框顶含问题")
+local all_txt = ""
+for i = 1, #vl do
+  all_txt = all_txt .. vtext(i)
+end
+h.assert_truthy(all_txt:find("答案: 这是 AI 的回答", 1, true), "框内含回答")
+local w1, w2 = vim.fn.strdisplaywidth(vtext(1)), vim.fn.strdisplaywidth(vtext(#vl))
+h.assert_eq(w1, w2, "框顶/底等宽")
+h.assert_eq(vim.fn.strdisplaywidth(vtext(2)), w1, "内容行与框同宽(右封口)")
 
 -- JSON 持久化
 local json = table.concat(vim.fn.readfile(dir .. "/.annotate/qa.json"), "")
@@ -87,7 +115,11 @@ vim.api.nvim_buf_set_lines(b2, 0, 1, false, { "local function alpha(a, b, c)" })
 render.entry(en5)
 mark = vim.api.nvim_buf_get_extmark_by_id(b2, render.ns(), en5.mark, { details = true })
 h.assert_truthy((mark[3].sign_text or ""):find("!", 1, true), "锚行改动后 stale")
-h.assert_truthy(mark[3].virt_lines[#mark[3].virt_lines][1][1]:find("已漂移"), "漂移提示")
+render.expand(b2, true) -- b2 默认折叠 → 展开看框内漂移提示
+render.entry(en5)
+mark = vim.api.nvim_buf_get_extmark_by_id(b2, render.ns(), en5.mark, { details = true })
+local bottom_txt = table.concat(vim.tbl_map(function(x) return x[1] end, mark[3].virt_lines[#mark[3].virt_lines]))
+h.assert_truthy(bottom_txt:find("已漂移"), "漂移提示")
 -- 重新锚定
 vim.api.nvim_set_current_buf(b2)
 vim.api.nvim_win_set_buf(0, b2)
@@ -97,12 +129,12 @@ mark = vim.api.nvim_buf_get_extmark_by_id(b2, render.ns(), en5.mark, { details =
 h.assert_truthy((mark[3].sign_text or ""):find("◆", 1, true), "重新锚定后恢复")
 
 -- ── 6. 折叠/展开 ─────────────────────────────────────────────────
-render.toggle(b2)
+render.expand(b2, false)
 render.buffer(b2)
 mark = vim.api.nvim_buf_get_extmark_by_id(b2, render.ns(), en5.mark, { details = true })
 h.assert_eq(mark[3].virt_lines, nil, "折叠无 virt_lines")
 h.assert_truthy(mark[3].virt_text, "折叠有行尾摘要")
-render.toggle(b2)
+render.expand(b2, true)
 render.buffer(b2)
 mark = vim.api.nvim_buf_get_extmark_by_id(b2, render.ns(), en5.mark, { details = true })
 h.assert_truthy(mark[3].virt_lines, "展开恢复")
@@ -135,10 +167,7 @@ local function float_wins()
   end
   return n
 end
-h.assert_truthy(float_wins() >= 1, "回答完成弹 glance 浮框")
--- 光标移动 → 自动收起
-vim.api.nvim_exec_autocmds("CursorMoved", {})
-h.assert_eq(float_wins(), 0, "光标一动浮框即收")
+h.assert_eq(float_wins(), 0, "回答完成不自动弹浮框")
 -- 回答仍持久化在代码里
 local en9 = store.entries_for(b9)[1]
 h.assert_truthy(en9.rounds[1].a:find("回答"), "答案在注释里")

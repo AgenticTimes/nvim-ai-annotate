@@ -111,11 +111,7 @@ function M.ask(question, range)
       render.entry(entry)
       vim.notify(("annotate: %s"):format(entry.error and "AI 调用失败，,za 可重试" or "回答完成"),
         entry.error and vim.log.levels.ERROR or vim.log.levels.INFO)
-      -- 回答完成自动弹浮框（钉在注释行旁、光标一动即收；失败不弹）
-      local r = (entry.rounds or {})[entry.shown or #entry.rounds]
-      if r and r.a and entry.buf == vim.api.nvim_get_current_buf() then
-        pcall(ui.glance, entry)
-      end
+      -- 回答完成不再自动弹浮框（需要查看用 ,qp peek）
     end)
   end
 
@@ -424,7 +420,68 @@ function M.list(scope)
     vim.notify(scope == "project" and "annotate: 项目里还没有注释" or "annotate: 本文件没有注释", vim.log.levels.WARN)
     return
   end
-  ui.list(build_items(entries, scope == "project"), {
+  local items = build_items(entries, scope == "project")
+  -- fzf-lua picker(与 <Leader>sp 同款实时过滤); 不可用回退自定义浮窗
+  local ok, fz = pcall(require, "fzf-lua")
+  if ok and fz.fzf_exec then
+    local lines = vim.tbl_map(function(x) return x[1] end, items)
+    -- 选中行 → entry → 该处代码上下文(fzf 右侧预览实时跟随光标)
+    local by_line = {}
+    for _, it in ipairs(items) do
+      by_line[it[1]] = it.en
+    end
+    local root = store.project_root(0)
+    local function preview_for(line)
+      local en = line and by_line[line]
+      if not en then
+        return "（无注释）"
+      end
+      local path = vim.fs.normalize((root and root .. "/" or "") .. en.path)
+      local f = io.open(path)
+      if not f then
+        return "（文件不存在: " .. en.path .. "）"
+      end
+      local all = f:read("*a")
+      f:close()
+      local src = vim.split(all, "\n", { plain = true })
+      local anchor = (M.entry_start(en) or 0) + 1
+      local ctx = 6
+      local lo = math.max(1, anchor - ctx)
+      local hi = math.min(#src, anchor + ctx)
+      local out = {}
+      for i = lo, hi do
+        local mark = i == anchor and "▸ " or "  "
+        out[#out + 1] = ("%5d │ %s%s"):format(i, mark, src[i] or "")
+      end
+      local q = ((en.rounds or {})[en.shown or #en.rounds] or {}).q or ""
+      table.insert(out, 1, "❓ " .. q)
+      return out
+    end
+    fz.fzf_exec(lines, {
+      prompt = scope == "project" and "annotate 项目注释❯ " or "annotate 注释❯ ",
+      fzf_opts = { ["--header"] = ("共 %d 条 · 回车跳转"):format(#entries) },
+      winopts = {
+        width = 0.95,
+        height = 0.75,
+        preview = { default = "right", layout = "flex", flip_columns = 110 },
+      },
+      preview = preview_for,
+      actions = {
+        ["default"] = function(sel)
+          local line = sel and sel[1]
+          if not line then
+            return
+          end
+          local en = by_line[line]
+          if en then
+            M._goto(en)
+          end
+        end,
+      },
+    })
+    return
+  end
+  ui.list(items, {
     title = ("annotate · %d 条注释 · %s"):format(#entries, scope == "project" and "项目" or "当前文件"),
     on_select = M._goto,
   })

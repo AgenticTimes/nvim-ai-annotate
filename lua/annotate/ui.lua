@@ -208,7 +208,8 @@ local function open_entry_float(en, cfg)
     width = width,
     height = height,
     style = "minimal",
-    border = "rounded",
+    -- pi.nvim thinking-box 风格虚线: N NE E SE S SW W NW
+    border = { "╭", "┄", "╮", "┊", "╯", "┄", "╰", "┊" },
     title = " " .. (cfg.title or "annotate · 问答记录") .. " ",
     title_pos = "center",
     zindex = 200,
